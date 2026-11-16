@@ -95,7 +95,7 @@ func TestParsePages(t *testing.T) {
 }
 
 func TestParseChapters(t *testing.T) {
-  body := `{"items":[{"id":3023040,"number":7,"name":"Love Swing-by"},{"id":3022890,"number":1.5,"name":""}],"meta":{"lastPage":1}}`
+  body := `{"items":[{"id":3023040,"number":7,"name":"Love Swing-by","language":"en","type":"official","createdAt":1783305299},{"id":3022890,"number":1.5,"name":"","language":"en","type":"unofficial","createdAt":1778466013}],"meta":{"lastPage":1}}`
 
   var chapters mangaFireChaptersResponse
   if err := json.Unmarshal([]byte(body), &chapters); err != nil {
@@ -109,6 +109,55 @@ func TestParseChapters(t *testing.T) {
   }
   if chapters.Items[1].Number.String() != "1.5" {
     t.Errorf("unexpected number %q", chapters.Items[1].Number.String())
+  }
+  if chapters.Items[0].Type != "official" || chapters.Items[1].Type != "unofficial" {
+    t.Errorf("unexpected types %q, %q", chapters.Items[0].Type, chapters.Items[1].Type)
+  }
+}
+
+// One language can hold the same chapter once per source
+func TestSourcesMangaFire(t *testing.T) {
+  chapterList := sortChaptersMangaFire([]ChapterMangaFire{
+    {ChapterID: 1, ChapterNumber: 2, ChapterType: "unofficial"},
+    {ChapterID: 2, ChapterNumber: 1, ChapterType: "unofficial"},
+    {ChapterID: 3, ChapterNumber: 1, ChapterType: "official"},
+    {ChapterID: 4, ChapterNumber: 3, ChapterType: ""},
+  })
+
+  // Duplicated numbers come out official first
+  if chapterList[0].ChapterID != 3 || chapterList[1].ChapterID != 2 {
+    t.Errorf("unexpected order %+v", chapterList)
+  }
+
+  sources := sourcesMangaFire(chapterList)
+  want := []MangaFireSource{
+    {"official", "Official", 1},
+    {"unknown", "Unknown", 1},
+    {"unofficial", "Unofficial", 2},
+  }
+  if len(sources) != len(want) {
+    t.Fatalf("got %+v, want %+v", sources, want)
+  }
+  for i := range want {
+    if sources[i] != want[i] {
+      t.Errorf("source %d: got %+v, want %+v", i, sources[i], want[i])
+    }
+  }
+}
+
+func TestFilterChaptersByType(t *testing.T) {
+  chapterList := []ChapterMangaFire{
+    {ChapterID: 1, ChapterNumber: 1, ChapterType: "official"},
+    {ChapterID: 2, ChapterNumber: 1, ChapterType: "unofficial"},
+    {ChapterID: 3, ChapterNumber: 2, ChapterType: "unofficial"},
+  }
+
+  filtered := filterChaptersByTypeMangaFire(chapterList, "unofficial")
+  if len(filtered) != 2 || filtered[0].ChapterID != 2 || filtered[1].ChapterID != 3 {
+    t.Errorf("unexpected chapters %+v", filtered)
+  }
+  if len(filterChaptersByTypeMangaFire(chapterList, "official")) != 1 {
+    t.Errorf("official filter should keep one chapter")
   }
 }
 

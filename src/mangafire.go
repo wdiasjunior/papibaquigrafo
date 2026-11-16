@@ -123,9 +123,41 @@ func mangafire() (result DownloadResult) {
     return downloadFailed(mangaTitle, "No chapters available.")
   }
 
+  // The api has no scanlation group names, only whether an upload is official
+  // or not, and a language can carry the same chapter once per source
+  sources := sourcesMangaFire(chapterList)
+  showSource := false
+  if len(sources) == 1 {
+    fmt.Println(fmt.Sprintf("\nSource: %s (%d chapters)", sources[0].Title, sources[0].Count))
+  } else {
+    fmt.Println("\nAvailable sources:")
+    for i, source := range sources {
+      fmt.Println(fmt.Sprintf("%d - %s (%d chapters)", i + 1, source.Title, source.Count))
+    }
+    fmt.Println(fmt.Sprintf("%d - All (%d chapters)", len(sources) + 1, len(chapterList)))
+
+    fmt.Printf("\nSelect source: ")
+    var sourceInput string
+    fmt.Scanf("%s", &sourceInput)
+    sourceIndex, _ := strconv.Atoi(sourceInput)
+    if sourceIndex < 1 || sourceIndex > len(sources) + 1 {
+      fmt.Println("Invalid selection.")
+      return downloadFailed(mangaTitle, "Invalid source selection.")
+    }
+    if sourceIndex <= len(sources) {
+      chapterList = filterChaptersByTypeMangaFire(chapterList, sources[sourceIndex - 1].Type)
+    } else {
+      showSource = true
+    }
+  }
+
   fmt.Println("")
   for i, chapter := range chapterList {
-    fmt.Println(fmt.Sprintf("%d - %s", i + 1, chapter.ChapterTitle))
+    if showSource {
+      fmt.Println(fmt.Sprintf("%d - %s [%s]", i + 1, chapter.ChapterTitle, chapter.ChapterType))
+    } else {
+      fmt.Println(fmt.Sprintf("%d - %s", i + 1, chapter.ChapterTitle))
+    }
   }
 
   fmt.Println("\nEnter the range of chapters you want to download.")
@@ -185,6 +217,13 @@ type ChapterMangaFire struct {
   ChapterNumStr string  // "10.5", drives the Ch.<n> folder name
   ChapterTitle  string
   ChapterLang   string
+  ChapterType   string  // "official", "unofficial" - the only source info the api has
+}
+
+type MangaFireSource struct {
+  Type  string // "official"
+  Title string // "Official"
+  Count int
 }
 
 type MangaFireLanguage struct {
@@ -204,6 +243,7 @@ type mangaFireChaptersResponse struct {
     Number   json.Number `json:"number"`
     Name     string      `json:"name"`
     Language string      `json:"language"`
+    Type     string      `json:"type"`
   } `json:"items"`
   Meta struct {
     LastPage int `json:"lastPage"`
@@ -777,6 +817,7 @@ func getChaptersMangaFire(_client *mangaFireClient, _hid string, _lang string) (
         ChapterNumStr: numStr,
         ChapterTitle:  title,
         ChapterLang:   language,
+        ChapterType:   chapterTypeMangaFire(item.Type),
       })
     }
 
@@ -794,11 +835,71 @@ func getChaptersMangaFire(_client *mangaFireClient, _hid string, _lang string) (
 
 // The api hands them back newest first
 func sortChaptersMangaFire(_chapterList []ChapterMangaFire) []ChapterMangaFire {
-  sort.Slice(_chapterList, func(i, j int) bool {
-    return _chapterList[i].ChapterNumber < _chapterList[j].ChapterNumber
+  sort.SliceStable(_chapterList, func(i, j int) bool {
+    if _chapterList[i].ChapterNumber != _chapterList[j].ChapterNumber {
+      return _chapterList[i].ChapterNumber < _chapterList[j].ChapterNumber
+    }
+    // Same chapter from two sources: keep them in a fixed order
+    return sourceLessMangaFire(_chapterList[i].ChapterType, _chapterList[j].ChapterType)
   })
 
   return _chapterList
+}
+
+func chapterTypeMangaFire(_type string) string {
+  chapterType := strings.ToLower(strings.TrimSpace(_type))
+  if chapterType == "" {
+    return "unknown"
+  }
+
+  return chapterType
+}
+
+// Official first, the rest alphabetically
+func sourceLessMangaFire(_a string, _b string) bool {
+  if (_a == "official") != (_b == "official") {
+    return _a == "official"
+  }
+
+  return _a < _b
+}
+
+func sourcesMangaFire(_chapterList []ChapterMangaFire) []MangaFireSource {
+  var sources []MangaFireSource
+  index := map[string]int{}
+
+  for _, chapter := range _chapterList {
+    chapterType := chapterTypeMangaFire(chapter.ChapterType)
+    if i, ok := index[chapterType]; ok {
+      sources[i].Count++
+      continue
+    }
+
+    index[chapterType] = len(sources)
+    sources = append(sources, MangaFireSource{
+      Type:  chapterType,
+      Title: strings.ToUpper(chapterType[:1]) + chapterType[1:],
+      Count: 1,
+    })
+  }
+
+  sort.Slice(sources, func(i, j int) bool {
+    return sourceLessMangaFire(sources[i].Type, sources[j].Type)
+  })
+
+  return sources
+}
+
+func filterChaptersByTypeMangaFire(_chapterList []ChapterMangaFire, _type string) []ChapterMangaFire {
+  var filtered []ChapterMangaFire
+
+  for _, chapter := range _chapterList {
+    if chapterTypeMangaFire(chapter.ChapterType) == _type {
+      filtered = append(filtered, chapter)
+    }
+  }
+
+  return filtered
 }
 
 func filterChaptersByLangMangaFire(_chapterList []ChapterMangaFire, _lang string) []ChapterMangaFire {
