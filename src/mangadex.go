@@ -51,6 +51,11 @@ func mangadex() DownloadResult {
   fmt.Println(mangaTitle)
   fmt.Println("")
   fmt.Println("Number of chapters: ", len(mangaChapters.Data))
+  // Without this an all-external title (MANGA Plus, K MANGA...) just shows 0
+  // chapters and looks like a broken connector
+  if hidden := countExternalChaptersMangadex(mangaInfo.Data.ID); hidden > 0 {
+    fmt.Printf("Hidden: %d chapters that only link to official sites (MANGA Plus, Manga UP!, K MANGA, ...)\n", hidden)
+  }
   fmt.Println("Available chapters:")
 
   var arr []string
@@ -80,6 +85,13 @@ func mangadex() DownloadResult {
     fmt.Printf("-> ")
     userInput, _ := _input.ReadString('\n')
     userInput = strings.TrimSuffix(userInput, "\n")
+
+    // The download path indexes the first chapter unconditionally, so an empty
+    // list must stop here. Covers are still hosted on MangaDex, so they stay available
+    if len(mangaChapters.Data) == 0 && userInput != "covers" && userInput != "quit" {
+      fmt.Println("\nNo chapters to download.")
+      return downloadFailed(mangaTitle, "No downloadable chapters")
+    }
 
     switch userInput {
       case "all":
@@ -284,11 +296,18 @@ type MangaChaptersMangadex struct {
   Total int `json:"total"`
 }
 
+var languageMangadex string = "en"
+
 // One page of the manga feed. The feed comes back in no particular order, so
 // every page has to be fetched before the list is sorted - a partial fetch is a
 // random subset of the chapters, not the first N of them.
-func getMangaChaptersPageMangadex(_mangaId string, _limit int, _offset int, _language string) (MangaChaptersMangadex, error) {
-  var url string = fmt.Sprintf("https://api.mangadex.org/manga/%s/feed?includeFuturePublishAt=0&limit=%d&offset=%d&contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica&contentRating[]=pornographic&translatedLanguage[]=%s", _mangaId, _limit, _offset, _language)
+//
+// includeExternalUrl: 0 = only chapters hosted on MangaDex, 1 = ONLY the ones
+// that link out to an official reader (MANGA Plus, Manga UP!, K MANGA, Comikey...),
+// omitted = both. External chapters have 0 pages or a single placeholder image,
+// never the real chapter, so downloads must always use 0.
+func getMangaChaptersPageMangadex(_mangaId string, _limit int, _offset int, _language string, _includeExternalUrl int) (MangaChaptersMangadex, error) {
+  var url string = fmt.Sprintf("https://api.mangadex.org/manga/%s/feed?includeFuturePublishAt=0&includeExternalUrl=%d&limit=%d&offset=%d&contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica&contentRating[]=pornographic&translatedLanguage[]=%s", _mangaId, _includeExternalUrl, _limit, _offset, _language)
   var page MangaChaptersMangadex
 
   resp, err := http.Get(url)
@@ -309,9 +328,8 @@ func getMangaChaptersPageMangadex(_mangaId string, _limit int, _offset int, _lan
 
 func getMangaChaptersMangadex(_mangaInfo MangaDataMangadex) (MangaChaptersMangadex, error) {
   var queryLimit int = 500
-  var selectedLanguage string = "en"
 
-  mangaChapters, err := getMangaChaptersPageMangadex(_mangaInfo.Data.ID, queryLimit, 0, selectedLanguage)
+  mangaChapters, err := getMangaChaptersPageMangadex(_mangaInfo.Data.ID, queryLimit, 0, languageMangadex, 0)
   if err != nil {
     return mangaChapters, err
   }
@@ -320,7 +338,7 @@ func getMangaChaptersMangadex(_mangaInfo MangaDataMangadex) (MangaChaptersMangad
   // The old loop stopped after the second page, which silently dropped every
   // chapter past 1000 on long running titles.
   for offset := queryLimit; offset < mangaChapters.Total; offset += queryLimit {
-    page, err := getMangaChaptersPageMangadex(_mangaInfo.Data.ID, queryLimit, offset, selectedLanguage)
+    page, err := getMangaChaptersPageMangadex(_mangaInfo.Data.ID, queryLimit, offset, languageMangadex, 0)
     if err != nil {
       return mangaChapters, err
     }
@@ -348,6 +366,17 @@ func getMangaChaptersMangadex(_mangaInfo MangaDataMangadex) (MangaChaptersMangad
   })
 
   return mangaChapters, nil
+}
+
+// How many chapters the feed hides because they only link to an official site.
+// limit=0 still returns the total. This only feeds a message, so a failed
+// lookup counts as 0 instead of stopping the run.
+func countExternalChaptersMangadex(_mangaId string) int {
+  page, err := getMangaChaptersPageMangadex(_mangaId, 0, 0, languageMangadex, 1)
+  if err != nil {
+    return 0
+  }
+  return page.Total
 }
 
 type MangaImagesMangadex struct {
