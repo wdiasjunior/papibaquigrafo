@@ -8,6 +8,7 @@ Websites currently supported:
 - tcb scans
 - mangafire
 - mangabat
+- comic walker
 
 ## How to run
 

@@ -51,7 +51,8 @@ Choose an option:
 3: TCB Scans
 4: MangaFire
 5: Mangabat
-6: Quit
+6: Comic Walker
+7: Quit
   `)
 
   loop: for {
@@ -81,7 +82,11 @@ Choose an option:
         fmt.Println("Mangabat")
         notifyDownloadResult("Mangabat", mangabat())
         break loop
-      case "6", "quit":
+      case "6":
+        fmt.Println("Comic Walker")
+        notifyDownloadResult("Comic Walker", comicwalker())
+        break loop
+      case "7", "quit":
         break loop
       default:
         fmt.Println("Invalid Option")
