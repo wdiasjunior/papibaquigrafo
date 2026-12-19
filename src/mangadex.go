@@ -392,6 +392,11 @@ func getMangaChapterImagesMangadex(_mangaTitle string, _mangaChapters MangaChapt
 
   userInput := strings.Split(_userInput, " ")
 
+  // In single folder mode every chapter lands in the same directory, so the
+  // page number has to keep counting across chapters - restarting at 1 makes
+  // each chapter overwrite the previous one
+  var pageOffset int = 0
+
   var i int = 0
   i: for {
     var chapterNameNoNIL string
@@ -460,12 +465,15 @@ func getMangaChapterImagesMangadex(_mangaTitle string, _mangaChapters MangaChapt
             }
           }
 
-          fsCreateFile(mangaChapterImages.Chapter.Data[j], _dir, j + 1, chapterImage, false, "")
+          fsCreateFile(mangaChapterImages.Chapter.Data[j], _dir, pageOffset + j + 1, chapterImage, false, "")
           if j < len(mangaChapterImages.Chapter.Data) - 1 {
             j++
           } else {
             break j
           }
+        }
+        if _singleFolder {
+          pageOffset += len(mangaChapterImages.Chapter.Data)
         }
       }
     }
