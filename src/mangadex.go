@@ -11,6 +11,7 @@ import (
   "strings"
   "bufio"
   "os"
+  "time"
 )
 
 func mangadex() DownloadResult {
@@ -235,26 +236,52 @@ type MangaCoversDataMangadex struct {
   Total int `json:"total"`
 }
 
+// One page of the cover list, retried until it comes back. Only ja and en are
+// requested: on titles with many scanlation covers the other languages used to
+// fill the whole first page and push the wanted ones past it.
+func getMangaCoversPageMangadex(_mangaId string, _limit int, _offset int) MangaCoversDataMangadex {
+  var url string = fmt.Sprintf("https://api.mangadex.org/cover?limit=%d&offset=%d&manga[]=%s&locales[]=ja&locales[]=en&order[volume]=asc", _limit, _offset, _mangaId)
+  for {
+    var page MangaCoversDataMangadex
+    resp, err := http.Get(url)
+    if err != nil {
+      fmt.Println("Request error. Retrying.")
+      time.Sleep(time.Second)
+      continue
+    }
+    body, err := ioutil.ReadAll(resp.Body)
+    resp.Body.Close()
+    if err != nil || resp.StatusCode != http.StatusOK {
+      fmt.Println("Request error. Retrying.")
+      time.Sleep(time.Second)
+      continue
+    }
+    if err := json.Unmarshal(body, &page); err != nil {
+      fmt.Println("Could not unmarshal JSON. Retrying.")
+      time.Sleep(time.Second)
+      continue
+    }
+    return page
+  }
+}
+
 func getMangaCoversMangadex(_mangaTitle string, _mangaId string) {
   // TODO
-  // - this breaks on one piece - 100+ covers
   // - automate saving covers in the first chapter of their respective volume
+  // 100 is the most /cover hands out per request
   var _limit = 100
-  var url string = fmt.Sprintf("https://api.mangadex.org/cover?limit=%d&manga[]=%s&order[createdAt]=asc&order[updatedAt]=asc&order[volume]=asc", _limit, _mangaId)
-  var mangaCoversData MangaCoversDataMangadex
+  mangaCoversData := getMangaCoversPageMangadex(_mangaId, _limit, 0)
+  // Keep paging until the offset passes Total - a single page silently dropped
+  // every cover past the first 100
+  for offset := _limit; offset < mangaCoversData.Total; offset += _limit {
+    page := getMangaCoversPageMangadex(_mangaId, _limit, offset)
+    // A stale Total must not keep this spinning on empty pages
+    if len(page.Data) == 0 {
+      break
+    }
+    mangaCoversData.Data = append(mangaCoversData.Data, page.Data...)
+  }
 
-  resp, err := http.Get(url)
-  if err != nil {
-    fmt.Println("Could not get manga covers info")
-  }
-  defer resp.Body.Close()
-  body, err := ioutil.ReadAll(resp.Body)
-  if err != nil {
-    fmt.Println("Could not parse body")
-  }
-  if err := json.Unmarshal(body, &mangaCoversData); err != nil {
-    fmt.Println("Could not unmarshal JSON")
-  }
   var dir string = fmt.Sprintf("%s%s/%s", downloadsRoot, authorSubDir, _mangaTitle)
   _dir := fsCreateDir(dir, true)
   for _, cover := range mangaCoversData.Data {
@@ -266,16 +293,19 @@ func getMangaCoversMangadex(_mangaTitle string, _mangaId string) {
         resp, err := http.Get(url)
         if err != nil {
           fmt.Println("Request error. Retrying.")
+          time.Sleep(time.Second)
           continue
         }
-        defer resp.Body.Close()
         res, err := ioutil.ReadAll(resp.Body)
-        if err != nil {
+        resp.Body.Close()
+        // A 429 or 5xx body is an error page, not the cover - never save it
+        if err != nil || resp.StatusCode != http.StatusOK {
           fmt.Println("Request error. Retrying.")
-        } else {
-          coverImage = res
-          break
+          time.Sleep(time.Second)
+          continue
         }
+        coverImage = res
+        break
       }
 
       var coverFileName = fmt.Sprintf("Cover %s - %s", cover.Attributes.Volume, cover.Attributes.Locale)
