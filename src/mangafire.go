@@ -1,14 +1,25 @@
 package src
 
 import (
+  "bytes"
+  "compress/flate"
+  "context"
+  "crypto/aes"
+  "crypto/cipher"
+  "crypto/hmac"
+  "crypto/sha256"
   "encoding/base64"
+  "encoding/hex"
   "encoding/json"
+  "errors"
   "fmt"
   "io/ioutil"
   "net/http"
+  "net/url"
   "os"
   "os/exec"
   "path/filepath"
+  "regexp"
   "sort"
   "strconv"
   "strings"
@@ -50,15 +61,12 @@ func mangafire() (result DownloadResult) {
     return downloadFailed("", "Invalid manga ID.")
   }
 
-  client, err := newClientMangaFire()
-  if err != nil {
-    fmt.Println("\n" + err.Error())
-    return downloadFailed("", err.Error())
-  }
+  client := newClientMangaFire()
 
-  err = client.retryUntilCleared(func() error {
+  var availableLanguages []MangaFireLanguage
+  err := client.retryUntilCleared(func() error {
     var attemptErr error
-    mangaTitle, attemptErr = getMangaTitleMangaFire(client, hid)
+    mangaTitle, availableLanguages, attemptErr = getMangaDetailsMangaFire(client, hid)
     return attemptErr
   })
   if err != nil {
@@ -68,18 +76,6 @@ func mangafire() (result DownloadResult) {
 
   fmt.Println("")
   fmt.Println(mangaTitle)
-
-  var chapterList []ChapterMangaFire
-  var availableLanguages []MangaFireLanguage
-  err = client.retryUntilCleared(func() error {
-    var attemptErr error
-    chapterList, availableLanguages, attemptErr = getChaptersMangaFire(client, hid, "")
-    return attemptErr
-  })
-  if err != nil {
-    fmt.Println("\n" + describeFailureMangaFire(err))
-    return downloadFailed(mangaTitle, describeFailureMangaFire(err))
-  }
 
   if len(availableLanguages) == 0 {
     fmt.Println("\nNo languages available.")
@@ -103,19 +99,15 @@ func mangafire() (result DownloadResult) {
   selectedLang := availableLanguages[langIndex - 1]
   langCode := strings.ToLower(selectedLang.Code)
 
-  // The first call already brought every language back, so only go out again
-  // when it could not all fit on one page
-  chapterList = filterChaptersByLangMangaFire(chapterList, langCode)
-  if len(chapterList) == 0 {
-    err = client.retryUntilCleared(func() error {
-      var attemptErr error
-      chapterList, _, attemptErr = getChaptersMangaFire(client, hid, langCode)
-      return attemptErr
-    })
-    if err != nil {
-      fmt.Println("\nCould not get the chapter list:", err)
-      return downloadFailed(mangaTitle, describeFailureMangaFire(err))
-    }
+  var chapterList []ChapterMangaFire
+  err = client.retryUntilCleared(func() error {
+    var attemptErr error
+    chapterList, attemptErr = getChaptersMangaFire(client, hid, langCode)
+    return attemptErr
+  })
+  if err != nil {
+    fmt.Println("\nCould not get the chapter list:", describeFailureMangaFire(err))
+    return downloadFailed(mangaTitle, describeFailureMangaFire(err))
   }
 
   if len(chapterList) == 0 {
@@ -212,7 +204,7 @@ func mangafire() (result DownloadResult) {
 }
 
 type ChapterMangaFire struct {
-  ChapterID     int     // /api/chapters/{id} returns the page list
+  ChapterID     string  // /api/v2/chapters/{id} returns the page list
   ChapterNumber float64 // for sorting
   ChapterNumStr string  // "10.5", drives the Ch.<n> folder name
   ChapterTitle  string
@@ -233,27 +225,30 @@ type MangaFireLanguage struct {
 
 type mangaFireDetailsResponse struct {
   Data struct {
-    Title string `json:"title"`
+    Title     string   `json:"title"`
+    Languages []string `json:"languages"` // "en", "es-la", "pt-br"
   } `json:"data"`
 }
 
 type mangaFireChaptersResponse struct {
-  Items []struct {
-    ID       int         `json:"id"`
+  Data []struct {
+    ID       string      `json:"id"`
     Number   json.Number `json:"number"`
     Name     string      `json:"name"`
     Language string      `json:"language"`
     Type     string      `json:"type"`
-  } `json:"items"`
+  } `json:"data"`
   Meta struct {
-    LastPage int `json:"lastPage"`
+    LastPage int `json:"last_page"` // only sent with with_total=1
   } `json:"meta"`
 }
 
 type mangaFirePagesResponse struct {
   Data struct {
-    Pages []struct {
-      URL string `json:"url"`
+    Pages struct {
+      Items []struct {
+        URL string `json:"url"`
+      } `json:"items"`
     } `json:"pages"`
   } `json:"data"`
 }
@@ -262,64 +257,35 @@ type mangaFirePagesResponse struct {
 // request signing
 ////////////////////////////////////////////////////////////////////////////////
 
-// Every /api/ request carries a "vrf" signature of its own path and query.
-// Three rounds of a chained substitution cipher, url safe base64, no padding.
-const vrfTable1MangaFire = "yINlmUNho8VYJT+ibTIP+9ESiULpVEtMOoD6U6lRE0R/xwXo/Xp9NrUgC4cw/Lmo33vUyjUE40kUoEWIr/fxfNNcq2s79ShQ5NhNrFnJ4hXPwOu/SuXzIbuTQKGFvfm08E9jvCfqAtoDqvQq3dVWPQFmJjgvkISBeXY3BgANR+yVnjGbcxZ47d6kLNfZPIayTq3/YGySb1KuVZodWp/WGNAO5pfMcpaK53Hhs0allBszaMaxuouOwdxbwgxIw6YunSsXjI05Yi0j9j4eHKfSXR8Ifo/Od+8iamRfCXTyvm7NGRGYdcQ0ywcK/u6RXhrbcCm4t2eCtrDgQVecJGkQ+A=="
-const vrfKey1MangaFire = "0Ec58JOY3uBzJK9m3zqIOpdlF7UFiax9DmA="
-const vrfTable2MangaFire = "IUFltCxD3Oc2cwCgkJffthaOg9cgPUb0LgW6H/VtfcF0kc5F25t+aWj6JH9VOhOaY0rAFdUxlDnl5BLNvwEJvQtP5qcw7vdb/K+chnbwnspSHT8mz5lqwz41TezG0hkO06FTjJZhsyNuFLDpD2ZZxQj/QIRcF90zpmQ7Byu483WsQqUE0C342HL+JXngRB6fRzxRyVTaKu83h7UYTJ0QMt6ixFh6S3F8gqkKwrGTL3jHNBsD45UnifK8+RGtishQV2K3rujLKEkiZxpr2dYcudFW4oFsDKhad3CLBvuyTqsCo4B7mL5IKQ1vXo/MOOvq1I1d8ar9X6Ttu5KF4fZgiA=="
-const vrfKey2MangaFire = "AAdjb1iPY8CiDmq9H34tKTBF8a3oDQ=="
-const vrfTable3MangaFire = "NQHlu1/wVO5EmkwQymF810qqY2xG1k2obcas4Z9mCsPEIFl9pRIjFxbJ7ybMHbBckT5Ton85E0FOeHezbh/mjlEYpmpnlXOS8dgrqeq2KfxImTh1YK9y0PeMNhzA1OQzSY9brYOJq/l2QnE/hwOeZIhPixVSKIUlDb5vLcH6RWKxkIEMuP0bDwIqQ71AJJaEaMJL7A6YtyIwoRT+L5v4aZzodN/0+3nOGsfblFjgxSfPzVDjNFeNl5P26+kEC/8AHgdrpAbt3hHz3HrRN1Y6e+JHgF7ncFWnoF0y3THL1S71WgWGCa6KtSzTCCG58n68nTyj2T3Sshk7utqCtMi/ZQ=="
-const vrfKey3MangaFire = "DELOJgPsVaCcblDtTGMdHzM="
+const apiPrefixMangaFire = "/api/v2"
 
-type vrfStageMangaFire struct {
-  table []byte
-  key   []byte
-  iv    int
+// Every /api/ request carries a "vrf" query param: the key prefix, the current
+// ten minute period in base 36, and the first 16 characters of an HMAC-SHA256
+// over "<period>\n<path>?<query>". The keys are not constants - the site bakes
+// new ones into its script bundle with every rebuild - see siteKeysMangaFire.
+type mangaFireKeys struct {
+  prefix string // "3kz", the first part of every vrf
+  sign   []byte // HMAC-SHA256 key the vrf is made with
+  data   []byte // AES-GCM key the x-enc response bodies are sealed with
 }
 
-var vrfStagesMangaFire = []vrfStageMangaFire{
-  {decodeBase64MangaFire(vrfTable1MangaFire), decodeBase64MangaFire(vrfKey1MangaFire), 0x5A},
-  {decodeBase64MangaFire(vrfTable2MangaFire), decodeBase64MangaFire(vrfKey2MangaFire), 0x35},
-  {decodeBase64MangaFire(vrfTable3MangaFire), decodeBase64MangaFire(vrfKey3MangaFire), 0xBA},
+func (k mangaFireKeys) ready() bool {
+  return k.prefix != "" && len(k.sign) > 0 && len(k.data) > 0
 }
 
-func decodeBase64MangaFire(_encoded string) []byte {
-  decoded, err := base64.StdEncoding.DecodeString(_encoded)
-  if err != nil {
-    return nil
-  }
-  return decoded
+func signMangaFire(_keys mangaFireKeys, _target string, _now time.Time) string {
+  period := strconv.FormatInt(_now.Unix() / 600, 36)
+
+  mac := hmac.New(sha256.New, _keys.sign)
+  mac.Write([]byte(period + "\n" + _target))
+
+  return fmt.Sprintf("%s.%s.%s", _keys.prefix, period, base64.URLEncoding.EncodeToString(mac.Sum(nil))[:16])
 }
 
-func signVrfMangaFire(_signPath string) string {
-  data := []byte(_signPath)
-
-  for _, stage := range vrfStagesMangaFire {
-    data = vrfEncryptMangaFire(data, stage)
-  }
-
-  return base64.RawURLEncoding.EncodeToString(data)
-}
-
-func vrfEncryptMangaFire(_data []byte, _stage vrfStageMangaFire) []byte {
-  out := make([]byte, len(_data))
-  prev := _stage.iv
-
-  for i := 0; i < len(_data); i++ {
-    prev = int(_stage.table[(int(_data[i]) ^ int(_stage.key[i % len(_stage.key)]) ^ prev) & 0xFF])
-    out[i] = byte(prev)
-  }
-
-  return out
-}
-
-// The signature covers the path without the /api prefix and the query sorted by
-// key, so the request has to send the params back in that same order
-func apiURLMangaFire(_path string, _params [][2]string) string {
-  return apiRequestURLMangaFire(baseURLMangaFire, _path, _params)
-}
-
-func apiRequestURLMangaFire(_baseURL string, _path string, _params [][2]string) string {
+// The signature covers the path and query exactly as they go out, with vrf
+// added last. The params are sorted only so that a url is always spelled the
+// same way.
+func apiRequestURLMangaFire(_baseURL string, _path string, _params [][2]string, _keys mangaFireKeys, _now time.Time) string {
   params := make([][2]string, len(_params))
   copy(params, _params)
   sort.SliceStable(params, func(i, j int) bool {
@@ -332,26 +298,37 @@ func apiRequestURLMangaFire(_baseURL string, _path string, _params [][2]string) 
   }
   query := strings.Join(pairs, "&")
 
-  signPath := _path
+  target := apiPrefixMangaFire + _path
+  separator := "?"
   if query != "" {
-    signPath = fmt.Sprintf("%s?%s", _path, query)
+    target = fmt.Sprintf("%s?%s", target, query)
+    separator = "&"
   }
 
-  signature := signVrfMangaFire(signPath)
-
-  if query != "" {
-    return fmt.Sprintf("%s/api%s?%s&vrf=%s", _baseURL, _path, query, signature)
-  }
-  return fmt.Sprintf("%s/api%s?vrf=%s", _baseURL, _path, signature)
+  return fmt.Sprintf("%s%s%svrf=%s", _baseURL, target, separator, signMangaFire(_keys, target, _now))
 }
 
-func vrfReadyMangaFire() bool {
-  for _, stage := range vrfStagesMangaFire {
-    if len(stage.table) != 256 || len(stage.key) == 0 {
-      return false
-    }
+// x-enc responses are a 12 byte nonce followed by AES-GCM over raw deflate
+func decryptBodyMangaFire(_body []byte, _key []byte) ([]byte, error) {
+  if len(_body) < 12 {
+    return nil, fmt.Errorf("encrypted response too short (%d bytes)", len(_body))
   }
-  return true
+
+  block, err := aes.NewCipher(_key)
+  if err != nil {
+    return nil, err
+  }
+  gcm, err := cipher.NewGCM(block)
+  if err != nil {
+    return nil, err
+  }
+
+  sealed, err := gcm.Open(nil, _body[:12], _body[12:], nil)
+  if err != nil {
+    return nil, fmt.Errorf("could not decrypt the response: %v", err)
+  }
+
+  return ioutil.ReadAll(flate.NewReader(bytes.NewReader(sealed)))
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -391,18 +368,35 @@ type mangaFireClient struct {
 
   // Where the fallback cookies come from - Firefox's cookie db, or a stub in tests
   cookieSource func() (string, string)
+
+  // The signing keys, read off the site the first time they are needed and
+  // again whenever the api says they have been retired
+  keys      mangaFireKeys
+  keySource func(_withCookies bool) (mangaFireKeys, error)
+
+  // Signatures are only good for their ten minute period; a stub in tests
+  now func() time.Time
 }
 
-func newClientMangaFire() (*mangaFireClient, error) {
-  if !vrfReadyMangaFire() {
-    return nil, fmt.Errorf("Request signing is broken - the built in vrf tables did not decode.")
-  }
-
-  return &mangaFireClient{
+func newClientMangaFire() *mangaFireClient {
+  client := &mangaFireClient{
     http:         &http.Client{Timeout: 60 * time.Second},
     baseURL:      baseURLMangaFire,
     cookieSource: firefoxCookiesMangaFire,
-  }, nil
+  }
+  client.keySource = func(_withCookies bool) (mangaFireKeys, error) {
+    return siteKeysMangaFire(client, _withCookies)
+  }
+
+  return client
+}
+
+func (c *mangaFireClient) clock() time.Time {
+  if c.now != nil {
+    return c.now()
+  }
+
+  return time.Now()
 }
 
 func (c *mangaFireClient) userAgent() string {
@@ -419,7 +413,7 @@ func (c *mangaFireClient) userAgent() string {
 // outlives it), so look for fresher cookies - and failing that, check whether
 // the plain route has opened back up before parking.
 func (c *mangaFireClient) apiGet(_path string, _params [][2]string) ([]byte, int, error) {
-  body, status, err := c.get(_path, _params, c.useCookies)
+  body, status, err := c.send(_path, _params, c.useCookies)
   if !isChallengedMangaFire(err) {
     return body, status, err
   }
@@ -430,15 +424,15 @@ func (c *mangaFireClient) apiGet(_path string, _params [][2]string) ([]byte, int
     }
     fmt.Println("Cloudflare refused the plain request - falling back on the Firefox cookies.")
     c.useCookies = true
-    return c.get(_path, _params, true)
+    return c.send(_path, _params, true)
   }
 
   if c.loadFirefoxCookies() {
     fmt.Println("Picked up newer Cloudflare cookies from Firefox.")
-    return c.get(_path, _params, true)
+    return c.send(_path, _params, true)
   }
 
-  plainBody, plainStatus, plainErr := c.get(_path, _params, false)
+  plainBody, plainStatus, plainErr := c.send(_path, _params, false)
   if isChallengedMangaFire(plainErr) {
     return body, status, err
   }
@@ -446,6 +440,43 @@ func (c *mangaFireClient) apiGet(_path string, _params [][2]string) ([]byte, int
   c.useCookies = false
 
   return plainBody, plainStatus, plainErr
+}
+
+// send makes one signed request on the given route. The keys are read off
+// the site the first time round, and again when the api answers key_retired -
+// the site rebuilds daily and every rebuild comes with new keys, so a long
+// download can easily see them change under it.
+func (c *mangaFireClient) send(_path string, _params [][2]string, _withCookies bool) ([]byte, int, error) {
+  if !c.keys.ready() {
+    if err := c.loadKeys(_withCookies); err != nil {
+      return nil, 0, err
+    }
+  }
+
+  body, status, err := c.get(_path, _params, _withCookies)
+  if !isKeyRetiredMangaFire(err) {
+    return body, status, err
+  }
+
+  fmt.Println("MangaFire has rotated its API keys - reading the new ones off the site.")
+  if err := c.loadKeys(_withCookies); err != nil {
+    return nil, 0, err
+  }
+
+  return c.get(_path, _params, _withCookies)
+}
+
+func (c *mangaFireClient) loadKeys(_withCookies bool) error {
+  keys, err := c.keySource(_withCookies)
+  if err != nil {
+    return err
+  }
+  if !keys.ready() {
+    return fmt.Errorf("the site's script bundle handed back incomplete signing keys")
+  }
+
+  c.keys = keys
+  return nil
 }
 
 // loadFirefoxCookies reads the cookies back and reports whether either moved
@@ -524,14 +555,36 @@ func (c *mangaFireClient) retryUntilCleared(_attempt func() error) error {
 }
 
 func (c *mangaFireClient) get(_path string, _params [][2]string, _withCookies bool) ([]byte, int, error) {
-  requestURL := apiRequestURLMangaFire(c.baseURL, _path, _params)
+  requestURL := apiRequestURLMangaFire(c.baseURL, _path, _params, c.keys, c.clock())
 
-  req, err := http.NewRequest("GET", requestURL, nil)
+  body, header, status, err := c.fetch(requestURL, _path, "application/json", _withCookies)
   if err != nil {
-    return nil, 0, err
+    return nil, status, err
+  }
+
+  if header.Get("x-enc") == "1" {
+    body, err = decryptBodyMangaFire(body, c.keys.data)
+    if err != nil {
+      return nil, status, fmt.Errorf("%s: %v", _path, err)
+    }
+  }
+
+  if !strings.HasPrefix(strings.TrimSpace(string(body)), "{") {
+    return nil, status, fmt.Errorf("unexpected non-JSON response for %s: %s", _path, truncateMangaFire(string(body), 200))
+  }
+
+  return body, status, nil
+}
+
+// fetch makes one GET on the given route and hands back the raw body. Anything
+// but a 200 comes back as an *apiErrorMangaFire.
+func (c *mangaFireClient) fetch(_requestURL string, _label string, _accept string, _withCookies bool) ([]byte, http.Header, int, error) {
+  req, err := http.NewRequest("GET", _requestURL, nil)
+  if err != nil {
+    return nil, nil, 0, err
   }
   req.Header.Set("User-Agent", plainUserAgentMangaFire)
-  req.Header.Set("Accept", "application/json")
+  req.Header.Set("Accept", _accept)
   req.Header.Set("Referer", fmt.Sprintf("%s/", c.baseURL))
   if _withCookies {
     // The clearance is tied to the user agent that earned it, so these two
@@ -543,40 +596,214 @@ func (c *mangaFireClient) get(_path string, _params [][2]string, _withCookies bo
 
   resp, err := c.http.Do(req)
   if err != nil {
-    return nil, 0, err
+    return nil, nil, 0, err
   }
   defer resp.Body.Close()
 
   body, err := ioutil.ReadAll(resp.Body)
   if err != nil {
-    return nil, resp.StatusCode, err
+    return nil, resp.Header, resp.StatusCode, err
   }
 
   if resp.StatusCode != 200 {
-    return nil, resp.StatusCode, fmt.Errorf("HTTP %d for %s: %s", resp.StatusCode, _path, truncateMangaFire(string(body), 200))
-  }
-  if !strings.HasPrefix(strings.TrimSpace(string(body)), "{") {
-    return nil, resp.StatusCode, fmt.Errorf("unexpected non-JSON response for %s: %s", _path, truncateMangaFire(string(body), 200))
+    return nil, resp.Header, resp.StatusCode, newAPIErrorMangaFire(resp, _label, body)
   }
 
-  return body, resp.StatusCode, nil
+  return body, resp.Header, resp.StatusCode, nil
 }
 
-// Cloudflare answers a refused request with 403. The api itself also uses 403
-// for a bad vrf signature ("Missing token.") - the body is kept in the error
-// so that case can be told apart by eye.
+// A refused or failed request. Cloudflare's challenge and the api's own errors
+// both come back as 403, and they need very different handling: only the
+// first is fixed by Firefox's cookies, while a retired key is fixed by reading
+// the new ones off the site.
+type apiErrorMangaFire struct {
+  status     int
+  path       string
+  body       string
+  code       string // the api's own error code: "key_retired", "invalid_token", "captcha_required", ...
+  message    string // the api's own message: "No query results for model [App\\Models\\Title] ..."
+  challenged bool   // something only the Firefox cookies get past
+}
+
+func newAPIErrorMangaFire(_resp *http.Response, _path string, _body []byte) *apiErrorMangaFire {
+  apiErr := &apiErrorMangaFire{status: _resp.StatusCode, path: _path, body: string(_body)}
+
+  var payload struct {
+    Message string `json:"message"`
+    Code    string `json:"code"`
+    Error   string `json:"error"`
+  }
+  isJSON := json.Unmarshal(_body, &payload) == nil
+  if isJSON {
+    apiErr.message = payload.Message
+    apiErr.code = payload.Code
+    if apiErr.code == "" {
+      apiErr.code = payload.Error
+    }
+  }
+
+  // Cloudflare's challenge is an html page, the api always answers in json.
+  // captcha_required is the site's own shape picking captcha, which is what
+  // waf_pass proves was solved - so Firefox's cookies are the way past it too.
+  if _resp.StatusCode == 403 {
+    apiErr.challenged = !isJSON || _resp.Header.Get("cf-mitigated") != "" || apiErr.code == "captcha_required"
+  }
+
+  return apiErr
+}
+
+func (e *apiErrorMangaFire) Error() string {
+  return fmt.Sprintf("HTTP %d for %s: %s", e.status, e.path, truncateMangaFire(e.body, 200))
+}
+
+func asAPIErrorMangaFire(_err error) (*apiErrorMangaFire, bool) {
+  var apiErr *apiErrorMangaFire
+  if errors.As(_err, &apiErr) {
+    return apiErr, true
+  }
+
+  return nil, false
+}
+
 func isChallengedMangaFire(_err error) bool {
-  return _err != nil && strings.Contains(_err.Error(), "HTTP 403")
+  apiErr, ok := asAPIErrorMangaFire(_err)
+  return ok && apiErr.challenged
 }
 
-// A 403 here always means the same thing, so say so instead of dumping the
-// whole challenge page at the user
+func isKeyRetiredMangaFire(_err error) bool {
+  apiErr, ok := asAPIErrorMangaFire(_err)
+  return ok && apiErr.status == 403 && apiErr.code == "key_retired"
+}
+
+// The api turning down the signature itself, rather than its age, means the
+// signing scheme has changed again
+func isSigningBrokenMangaFire(_err error) bool {
+  apiErr, ok := asAPIErrorMangaFire(_err)
+  return ok && apiErr.status == 403 && (apiErr.code == "invalid_token" || apiErr.code == "missing_token")
+}
+
+// Say what went wrong instead of dumping a challenge page at the user
 func describeFailureMangaFire(_err error) string {
   if isChallengedMangaFire(_err) {
     return fmt.Sprintf("Cloudflare refused the request on both routes. Open %s in Firefox, let the page load, then run this again.", baseURLMangaFire)
   }
+  if isSigningBrokenMangaFire(_err) {
+    return fmt.Sprintf("MangaFire turned down the request signature (%v) - the site has changed how requests are signed, and the connector needs updating.", _err)
+  }
 
   return fmt.Sprintf("%v", _err)
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// signing keys
+////////////////////////////////////////////////////////////////////////////////
+
+// The home page links the site's script bundle by a hashed name that changes
+// with every rebuild
+var polyfillScriptRegexMangaFire = regexp.MustCompile(`https:[^"]+/polyfill-[^"]+\.js`)
+
+const keysTimeoutMangaFire = 90 * time.Second
+
+// The signing keys only exist inside a heavily obfuscated script bundle, which
+// decrypts them at run time and hands them straight to WebCrypto. There is no
+// reading them out of the source, so run the bundle and catch them on their
+// way into crypto.subtle.importKey - the same trick the Keiyoushi extension
+// plays in a WebView. Then ask the bundle to sign a url and keep the prefix
+// off its vrf.
+//
+// The bundle checks it is in a browser: it salts the key its constants are
+// encrypted with with navigator.appCodeName (every browser says "Mozilla",
+// Deno says nothing, and the constants decode to garbage), and it wants a
+// document and an XMLHttpRequest to hang its anti-devtools checks on.
+const keysShimMangaFire = `
+const keys = {};
+const importKey = SubtleCrypto.prototype.importKey;
+SubtleCrypto.prototype.importKey = function (format, key, algorithm) {
+  keys[algorithm.name ?? algorithm] = Array.from(new Uint8Array(key), (b) => b.toString(16).padStart(2, '0')).join('');
+  return importKey.apply(this, arguments);
+};
+Object.defineProperty(navigator, 'appCodeName', { value: 'Mozilla', configurable: true });
+globalThis.window = globalThis;
+globalThis.document = {
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  getElementById: () => null,
+  addEventListener() {},
+  removeEventListener() {},
+};
+globalThis.XMLHttpRequest = function XMLHttpRequest() {};
+const site = await import(Deno.args[0]);
+const sign = Object.values(site).find((value) => typeof value === 'function' && value.length === 2);
+if (!sign) throw new Error('the bundle no longer exports a signing function');
+const { url } = await sign({ url: location.origin + '/api/v2/me' }, (config) => config.url);
+const prefix = new URL(url).searchParams.get('vrf').split('.')[0];
+console.log(JSON.stringify({ prefix, sign: keys['HMAC'], data: keys['AES-GCM'] }));
+Deno.exit(0);
+`
+
+// siteKeysMangaFire runs the site's bundle under Deno. Deno grants nothing by
+// default, and the only permission handed out is importing modules from the
+// bundle's own host - the site's code cannot touch the disk, the environment
+// or the network beyond that.
+func siteKeysMangaFire(_client *mangaFireClient, _withCookies bool) (mangaFireKeys, error) {
+  if _, err := exec.LookPath("deno"); err != nil {
+    return mangaFireKeys{}, fmt.Errorf("MangaFire now keeps its API keys inside obfuscated JavaScript, and Deno is needed to read them out. Install deno (https://deno.com) and run this again.")
+  }
+
+  home, _, _, err := _client.fetch(_client.baseURL + "/", "/", "text/html", _withCookies)
+  if err != nil {
+    return mangaFireKeys{}, fmt.Errorf("could not load the home page to find the signing script: %w", err)
+  }
+
+  scriptURL := polyfillScriptRegexMangaFire.FindString(string(home))
+  if scriptURL == "" {
+    return mangaFireKeys{}, fmt.Errorf("could not find the signing script (polyfill-*.js) on the home page - the site layout has changed")
+  }
+  script, err := url.Parse(scriptURL)
+  if err != nil {
+    return mangaFireKeys{}, fmt.Errorf("bad signing script url %q: %v", scriptURL, err)
+  }
+
+  ctx, cancel := context.WithTimeout(context.Background(), keysTimeoutMangaFire)
+  defer cancel()
+
+  cmd := exec.CommandContext(ctx, "deno", "run", "--quiet", "--no-config",
+    "--location", _client.baseURL + "/",
+    "--allow-import=" + script.Host,
+    "-", scriptURL)
+  cmd.Stdin = strings.NewReader(keysShimMangaFire)
+  cmd.Env = append(os.Environ(), "NO_COLOR=1")
+  var stderr bytes.Buffer
+  cmd.Stderr = &stderr
+
+  out, err := cmd.Output()
+  if ctx.Err() == context.DeadlineExceeded {
+    return mangaFireKeys{}, fmt.Errorf("reading the signing keys out of %s timed out", scriptURL)
+  }
+  if err != nil {
+    return mangaFireKeys{}, fmt.Errorf("could not read the signing keys out of %s: %v: %s", scriptURL, err, truncateMangaFire(stderr.String(), 300))
+  }
+
+  return parseKeysMangaFire(out)
+}
+
+func parseKeysMangaFire(_out []byte) (mangaFireKeys, error) {
+  var raw struct {
+    Prefix string `json:"prefix"`
+    Sign   string `json:"sign"`
+    Data   string `json:"data"`
+  }
+  if err := json.Unmarshal(bytes.TrimSpace(_out), &raw); err != nil {
+    return mangaFireKeys{}, fmt.Errorf("unexpected output from the key reader: %s", truncateMangaFire(string(_out), 200))
+  }
+
+  sign, signErr := hex.DecodeString(raw.Sign)
+  data, dataErr := hex.DecodeString(raw.Data)
+  if raw.Prefix == "" || signErr != nil || dataErr != nil || len(sign) != 32 || len(data) != 32 {
+    return mangaFireKeys{}, fmt.Errorf("the key reader came back with unusable keys: %s", truncateMangaFire(string(_out), 200))
+  }
+
+  return mangaFireKeys{prefix: raw.Prefix, sign: sign, data: data}, nil
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -730,24 +957,45 @@ func hidMangaFire(_input string) string {
   return input
 }
 
-func getMangaTitleMangaFire(_client *mangaFireClient, _hid string) (string, error) {
-  body, status, err := _client.apiGet(fmt.Sprintf("/titles/%s", _hid), nil)
+// The title's details are also the only place the available languages are
+// listed - the chapter list quietly falls back on English when it is asked
+// for no language in particular
+func getMangaDetailsMangaFire(_client *mangaFireClient, _hid string) (string, []MangaFireLanguage, error) {
+  body, _, err := _client.apiGet(fmt.Sprintf("/titles/%s", _hid), nil)
   if err != nil {
-    if status == 404 {
-      return "", fmt.Errorf("no manga found with id %s", _hid)
+    // A missing title and a missing route are both 404 - only call it a
+    // missing title when the api says so, or the next time the api moves it
+    // looks like every manga has vanished
+    if apiErr, ok := asAPIErrorMangaFire(err); ok && apiErr.status == 404 && strings.Contains(apiErr.message, "No query results") {
+      return "", nil, fmt.Errorf("no manga found with id %s", _hid)
     }
-    return "", err
+    return "", nil, err
   }
 
   var details mangaFireDetailsResponse
   if err := json.Unmarshal(body, &details); err != nil {
-    return "", err
-  }
-  if details.Data.Title == "" {
-    return _hid, nil
+    return "", nil, err
   }
 
-  return details.Data.Title, nil
+  title := details.Data.Title
+  if title == "" {
+    title = _hid
+  }
+
+  var languages []MangaFireLanguage
+  seen := map[string]bool{}
+  for _, code := range details.Data.Languages {
+    code = strings.ToLower(strings.TrimSpace(code))
+    if code != "" && !seen[code] {
+      seen[code] = true
+      languages = append(languages, newLanguageMangaFire(code))
+    }
+  }
+  sort.Slice(languages, func(i, j int) bool {
+    return languages[i].Code < languages[j].Code
+  })
+
+  return title, languages, nil
 }
 
 func newLanguageMangaFire(_code string) MangaFireLanguage {
@@ -763,12 +1011,8 @@ func newLanguageMangaFire(_code string) MangaFireLanguage {
 // chapters
 ////////////////////////////////////////////////////////////////////////////////
 
-// Leaving the language out returns every language at once, which is where the
-// list of available ones comes from - nothing else in the api reports them
-func getChaptersMangaFire(_client *mangaFireClient, _hid string, _lang string) ([]ChapterMangaFire, []MangaFireLanguage, error) {
+func getChaptersMangaFire(_client *mangaFireClient, _hid string, _lang string) ([]ChapterMangaFire, error) {
   var chapterList []ChapterMangaFire
-  var languages []MangaFireLanguage
-  seen := map[string]bool{}
 
   lastPage := 1
   for page := 1; page <= lastPage; page++ {
@@ -776,27 +1020,26 @@ func getChaptersMangaFire(_client *mangaFireClient, _hid string, _lang string) (
       time.Sleep(500 * time.Millisecond)
     }
 
+    // meta.last_page only comes back when with_total is asked for
     params := [][2]string{
+      {"language", _lang},
       {"limit", strconv.Itoa(chapterPageSizeMangaFire)},
       {"order", "desc"},
       {"page", strconv.Itoa(page)},
-      {"sort", "number"},
-    }
-    if _lang != "" {
-      params = append(params, [2]string{"language", _lang})
+      {"with_total", "1"},
     }
 
     body, _, err := _client.apiGet(fmt.Sprintf("/titles/%s/chapters", _hid), params)
     if err != nil {
-      return nil, nil, err
+      return nil, err
     }
 
     var chapters mangaFireChaptersResponse
     if err := json.Unmarshal(body, &chapters); err != nil {
-      return nil, nil, err
+      return nil, err
     }
 
-    for _, item := range chapters.Items {
+    for _, item := range chapters.Data {
       numStr := trimChapterNumberMangaFire(item.Number.String())
       number, _ := strconv.ParseFloat(numStr, 64)
 
@@ -805,18 +1048,12 @@ func getChaptersMangaFire(_client *mangaFireClient, _hid string, _lang string) (
         title = fmt.Sprintf("Ch. %s - %s", numStr, item.Name)
       }
 
-      language := strings.ToLower(item.Language)
-      if language != "" && !seen[language] {
-        seen[language] = true
-        languages = append(languages, newLanguageMangaFire(language))
-      }
-
       chapterList = append(chapterList, ChapterMangaFire{
         ChapterID:     item.ID,
         ChapterNumber: number,
         ChapterNumStr: numStr,
         ChapterTitle:  title,
-        ChapterLang:   language,
+        ChapterLang:   strings.ToLower(item.Language),
         ChapterType:   chapterTypeMangaFire(item.Type),
       })
     }
@@ -826,11 +1063,7 @@ func getChaptersMangaFire(_client *mangaFireClient, _hid string, _lang string) (
     }
   }
 
-  sort.Slice(languages, func(i, j int) bool {
-    return languages[i].Code < languages[j].Code
-  })
-
-  return sortChaptersMangaFire(chapterList), languages, nil
+  return sortChaptersMangaFire(chapterList), nil
 }
 
 // The api hands them back newest first
@@ -902,18 +1135,6 @@ func filterChaptersByTypeMangaFire(_chapterList []ChapterMangaFire, _type string
   return filtered
 }
 
-func filterChaptersByLangMangaFire(_chapterList []ChapterMangaFire, _lang string) []ChapterMangaFire {
-  var filtered []ChapterMangaFire
-
-  for _, chapter := range _chapterList {
-    if chapter.ChapterLang == _lang {
-      filtered = append(filtered, chapter)
-    }
-  }
-
-  return filtered
-}
-
 func trimChapterNumberMangaFire(_number string) string {
   number := strings.TrimSuffix(_number, ".0")
   if number == "" {
@@ -930,7 +1151,7 @@ func trimChapterNumberMangaFire(_number string) string {
 func getChapterImagesMangaFire(_client *mangaFireClient, _mangaTitle string, _mangaChapter ChapterMangaFire, _langSuffix string) error {
   // One request returns every page - the reader itself lazy loads them, which
   // is why scraping the page only ever yielded the handful already on screen
-  body, _, err := _client.apiGet(fmt.Sprintf("/chapters/%d", _mangaChapter.ChapterID), nil)
+  body, _, err := _client.apiGet(fmt.Sprintf("/chapters/%s", _mangaChapter.ChapterID), nil)
   if err != nil {
     return err
   }
@@ -941,7 +1162,7 @@ func getChapterImagesMangaFire(_client *mangaFireClient, _mangaTitle string, _ma
   }
 
   var chapterImagesList []string
-  for _, page := range pages.Data.Pages {
+  for _, page := range pages.Data.Pages.Items {
     if page.URL != "" {
       chapterImagesList = append(chapterImagesList, page.URL)
     }
